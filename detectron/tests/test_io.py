@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Model I/O regressions. All HTTP responses are in memory."""
 from __future__ import absolute_import, division, print_function, unicode_literals
 
@@ -27,6 +28,31 @@ class ModelIOTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         self.addCleanup(setattr, model_io.urllib2, 'urlopen', model_io.urllib2.urlopen)
         self.url = 'https://models.invalid/model.pkl'
+
+    @unittest.skipUnless(hasattr(os, 'PathLike'), 'requires the filesystem path protocol')
+    def test_local_path_objects_need_no_network_or_cache_directory(self):
+        from pathlib import Path
+        target = Path(self.root) / 'données.pkl'
+        model_io.urllib2.urlopen = lambda url: self.fail('unexpected download')
+        model_io.save_object([1, 2], target)
+        self.assertIs(model_io.cache_url(target, None), target)
+        self.assertEqual(model_io._get_file_md5sum(target),
+                         hashlib.md5(target.read_bytes()).hexdigest())
+
+    def test_failed_local_save_preserves_previous_data(self):
+        model_io.save_object([1, 2], self.target)
+        with open(self.target, 'rb') as stream:
+            before = stream.read()
+
+        class Broken(object):
+            def __reduce__(self):
+                raise ValueError('serialization interrupted')
+
+        with self.assertRaises(ValueError):
+            model_io.save_object([0, Broken()], self.target)
+        with open(self.target, 'rb') as stream:
+            self.assertEqual(stream.read(), before)
+        self.assertEqual(os.listdir(self.root), ['model.pkl'])
 
     def test_partial_download_never_replaces_checkpoint(self):
         model_io.save_object([1, 2], self.target)

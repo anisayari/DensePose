@@ -56,6 +56,8 @@ def save_object(obj, file_name):
 
 def cache_url(url_or_file, cache_dir):
     """Cache a remote model or return an existing local path unchanged."""
+    if isinstance(url_or_file, getattr(os, 'PathLike', ())):
+        return url_or_file
     if not re.match(r'^https?://', url_or_file, re.IGNORECASE):
         return url_or_file
 
