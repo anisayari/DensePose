@@ -12,51 +12,76 @@ from __future__ import division
 from __future__ import print_function
 from __future__ import unicode_literals
 
-import cPickle as pickle
+from contextlib import closing, contextmanager
 import hashlib
 import logging
 import os
 import re
 import sys
-import urllib2
+import tempfile
+
+try:
+    import cPickle as pickle
+    import urllib2
+    from urlparse import urlsplit
+except ImportError:  # Python 3
+    import pickle
+    from urllib import request as urllib2
+    from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
 
+@contextmanager
+def _atomic_writer(file_name):
+    """Only publish a checkpoint or download after a complete, closed write."""
+    target = os.path.abspath(file_name)
+    stream = tempfile.NamedTemporaryFile(
+        dir=os.path.dirname(target), delete=False
+    )
+    try:
+        with stream:
+            yield stream
+        getattr(os, 'replace', os.rename)(stream.name, target)
+    finally:
+        if os.path.exists(stream.name):
+            os.unlink(stream.name)
+
+
 def save_object(obj, file_name):
-    """Save a Python object by pickling it."""
-    file_name = os.path.abspath(file_name)
-    with open(file_name, 'wb') as f:
+    """Save a Python object without truncating a previous checkpoint on error."""
+    with _atomic_writer(file_name) as f:
         pickle.dump(obj, f, pickle.HIGHEST_PROTOCOL)
 
 
 def cache_url(url_or_file, cache_dir):
-    """Download the file specified by the URL to the cache_dir and return the
-    path to the cached file. If the argument is not a URL, simply return it as
-    is.
-    """
-    is_url = re.match(r'^(?:http)s?://', url_or_file, re.IGNORECASE) is not None
-
-    if not is_url:
+    """Cache a remote model or return an existing local path unchanged."""
+    if not re.match(r'^https?://', url_or_file, re.IGNORECASE):
         return url_or_file
-    #
-    url = url_or_file
-    #
-    Len_filename  = len( url.split('/')[-1] )
-    BASE_URL  =  url[0:-Len_filename-1]
-    #
-    cache_file_path = url.replace(BASE_URL, cache_dir)
-    if os.path.exists(cache_file_path):
-        #assert_cache_file_is_ok(url, cache_file_path)
+
+    url = urlsplit(url_or_file)
+    filename = url.path.rsplit('/', 1)[-1]
+    if (not url.hostname or filename in ('', '.', '..') or
+            '\\' in filename or os.path.splitdrive(filename)[0]):
+        raise ValueError('Expected a URL ending in a model filename')
+    # Keep the existing flat cache for ordinary model URLs. Query strings
+    # may contain signed parameters and must not appear in local filenames.
+    if url.query:
+        key = hashlib.sha256(url_or_file.encode('utf-8')).hexdigest()
+        cache_dir = os.path.join(cache_dir, key)
+    cache_file_path = os.path.join(cache_dir, filename)
+    if os.path.isfile(cache_file_path) and os.path.getsize(cache_file_path):
         return cache_file_path
 
-    cache_file_dir = os.path.dirname(cache_file_path)
-    if not os.path.exists(cache_file_dir):
-        os.makedirs(cache_file_dir)
+    if cache_dir and not os.path.isdir(cache_dir):
+        try:
+            os.makedirs(cache_dir)
+        except OSError:
+            if not os.path.isdir(cache_dir):
+                raise
 
-    logger.info('Downloading remote file {} to {}'.format(url, cache_file_path))
-    download_url(url, cache_file_path)
-    #assert_cache_file_is_ok(url, cache_file_path)
+    logger.info('Downloading model to {}'.format(cache_file_path))
+    download_url(url_or_file, cache_file_path)
     return cache_file_path
 
 
@@ -66,12 +91,11 @@ def assert_cache_file_is_ok(url, file_path):
     # return local path
     cache_file_md5sum = _get_file_md5sum(file_path)
     ref_md5sum = _get_reference_md5sum(url)
-    assert cache_file_md5sum == ref_md5sum, \
-        ('Target URL {} appears to be downloaded to the local cache file '
-         '{}, but the md5 hash of the local file does not match the '
-         'reference (actual: {} vs. expected: {}). You may wish to delete '
-         'the cached file and try again to trigger automatic '
-         'download.').format(url, file_path, cache_file_md5sum, ref_md5sum)
+    if cache_file_md5sum != ref_md5sum:
+        raise AssertionError(
+            'Cached file {} has md5 {} (expected {}). Remove it to retry.'.
+            format(file_path, cache_file_md5sum, ref_md5sum)
+        )
 
 
 def _progress_bar(count, total):
@@ -101,34 +125,41 @@ def download_url(
     Credit:
     https://stackoverflow.com/questions/2028517/python-urllib2-progress-hook
     """
-    response = urllib2.urlopen(url)
-    total_size = response.info().getheader('Content-Length').strip()
-    total_size = int(total_size)
+    if chunk_size <= 0:
+        raise ValueError('chunk_size must be positive')
     bytes_so_far = 0
-
-    with open(dst_file_path, 'wb') as f:
-        while 1:
-            chunk = response.read(chunk_size)
-            bytes_so_far += len(chunk)
-            if not chunk:
-                break
-            if progress_hook:
-                progress_hook(bytes_so_far, total_size)
-            f.write(chunk)
-
+    with closing(urllib2.urlopen(url)) as response:
+        header = response.info().get('Content-Length')
+        total_size = int(header) if header is not None else None
+        with _atomic_writer(dst_file_path) as f:
+            while True:
+                chunk = response.read(chunk_size)
+                if not chunk:
+                    break
+                f.write(chunk)
+                bytes_so_far += len(chunk)
+                if progress_hook and total_size:
+                    progress_hook(bytes_so_far, total_size)
+            if total_size is not None and bytes_so_far != total_size:
+                raise IOError('Download size does not match Content-Length')
+            if not bytes_so_far:
+                raise IOError('Empty download')
     return bytes_so_far
 
 
 def _get_file_md5sum(file_name):
-    """Compute the md5 hash of a file."""
+    """Compute the legacy model checksum in bounded memory."""
     hash_obj = hashlib.md5()
-    with open(file_name, 'r') as f:
-        hash_obj.update(f.read())
+    with open(file_name, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            hash_obj.update(chunk)
     return hash_obj.hexdigest()
 
 
 def _get_reference_md5sum(url):
     """By convention the md5 hash for url is stored in url + '.md5sum'."""
-    url_md5sum = url + '.md5sum'
-    md5sum = urllib2.urlopen(url_md5sum).read().strip()
-    return md5sum
+    with closing(urllib2.urlopen(url + '.md5sum')) as response:
+        fields = response.read().decode('ascii').split()
+        if not fields or not re.match(r'^[a-fA-F0-9]{32}$', fields[0]):
+            raise ValueError('Invalid reference md5sum')
+        return fields[0].lower()
