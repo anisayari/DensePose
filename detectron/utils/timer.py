@@ -22,6 +22,9 @@ from __future__ import unicode_literals
 
 import time
 
+# Python 2 has no monotonic clock in the standard library.
+_clock = getattr(time, 'monotonic', time.time)
+
 
 class Timer(object):
     """A simple timer."""
@@ -30,12 +33,13 @@ class Timer(object):
         self.reset()
 
     def tic(self):
-        # using time.time instead of time.clock because time time.clock
-        # does not normalize for multithreading
-        self.start_time = time.time()
+        self.start_time = _clock()
 
     def toc(self, average=True):
-        self.diff = time.time() - self.start_time
+        if self.start_time is None:
+            raise RuntimeError('Call tic() before each toc()')
+        self.diff = max(0., _clock() - self.start_time)
+        self.start_time = None
         self.total_time += self.diff
         self.calls += 1
         self.average_time = self.total_time / self.calls
@@ -47,6 +51,6 @@ class Timer(object):
     def reset(self):
         self.total_time = 0.
         self.calls = 0
-        self.start_time = 0.
+        self.start_time = None
         self.diff = 0.
         self.average_time = 0.
