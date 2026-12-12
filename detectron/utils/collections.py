@@ -37,22 +37,26 @@ class AttrDict(dict):
                 self[name] = value
         else:
             raise AttributeError(
-                'Attempted to set "{}" to "{}", but AttrDict is immutable'.
-                format(name, value)
+                'Cannot set "{}" on an immutable AttrDict'.format(name)
             )
 
     def immutable(self, is_immutable):
-        """Set immutability to is_immutable and recursively apply the setting
-        to all nested AttrDicts.
+        """Guard attribute assignment on all reachable AttrDicts.
+
+        Plain containers may hold shared or cyclic configuration sections.
+        The containers themselves retain their usual mutation semantics.
         """
-        self.__dict__[AttrDict.IMMUTABLE] = is_immutable
-        # Recursively set immutable state
-        for v in self.__dict__.values():
-            if isinstance(v, AttrDict):
-                v.immutable(is_immutable)
-        for v in self.values():
-            if isinstance(v, AttrDict):
-                v.immutable(is_immutable)
+        pending = [self]
+        seen = set()
+        while pending:
+            item = pending.pop()
+            if not isinstance(item, (dict, list, tuple)) or id(item) in seen:
+                continue
+            seen.add(id(item))
+            if isinstance(item, AttrDict):
+                item.__dict__[AttrDict.IMMUTABLE] = is_immutable
+                pending.extend(item.__dict__.values())
+            pending.extend(item.values() if isinstance(item, dict) else item)
 
     def is_immutable(self):
         return self.__dict__[AttrDict.IMMUTABLE]
